@@ -1,9 +1,14 @@
 """法人番号公表サイトの CSV(zip) を raw_stage に投入する。
 
-使い方:
-    uv run python scripts/load_houjin.py data/raw/31_tottori_all_20261031.zip
+    # 全件
+    uv run python scripts/load_houjin.py data/raw/31_tottori_all_20261030.zip
     uv run python scripts/load_houjin.py <zip> --city-code 201 --city-code 202
-    uv run python scripts/load_houjin.py <差分zip> --pref-code 31
+    # 差分（ファイル名が diff_ で始まるものを差分として扱う）
+    uv run python scripts/load_houjin.py data/raw/diff_20261102.zip --pref-code 31
+
+差分の取り込み条件:
+    「--pref-code / --city-code の範囲内」または「その日より前に raw_stage に入った法人番号」。
+    差分は日付順に適用する（全件より後の日付で、未投入の日は投入済みの差分より後であること）。
 """
 from __future__ import annotations
 
@@ -38,6 +43,12 @@ META_COLUMNS = ["_source_file", "_file_date", "_loaded_at"]
 SCHEMA = "raw_stage"
 TABLE = "houjin_bangou"
 CORPORATE_NUMBER_RE = re.compile(r"^\d{13}$")
+DIFF_PREFIX = "diff_"
+
+
+class NoRowError(Exception):
+    """投入件数が0件。トランザクションを巻き戻すために送出する。"""
+
 
 
 # ---------------------------------------------------------------------------
@@ -98,24 +109,64 @@ def read_rows(path: Path) -> Iterator[list[str]]:
                     yield row
 
 
+
 # ---------------------------------------------------------------------------
-# 4. 絞り込み
+# 4. 差分の前提チェックと、追跡対象の法人番号
+# ---------------------------------------------------------------------------
+def check_diff_order(conn: psycopg.Connection, source_file: str, file_date: date) -> None:
+    row = conn.execute(
+        f"""
+        select
+            max(_file_date) filter (where not starts_with(_source_file, %(p)s)),
+            max(_file_date) filter (where starts_with(_source_file, %(p)s)),
+            coalesce(bool_or(_source_file = %(f)s), false)
+        from {SCHEMA}.{TABLE}
+        """,
+        {"p": DIFF_PREFIX, "f": source_file},
+    ).fetchone()
+    assert row is not None # 制約クエリは必ず1行返す
+    full_max, diff_max, already_loaded = row
+
+    if full_max is None:
+        sys.exit("全件データが未投入です。先に全件を投入してください")
+    if file_date <= full_max:
+        sys.exit(f"{source_file}: 全件({full_max}) に反映済みの日付です")
+    if not already_loaded and diff_max is not None and file_date < diff_max:
+        sys.exit(f"{source_file}: 投入済みの差分 ({diff_max}) より前の日付です。日付順に適用してください。")
+
+
+def known_corporate_numbers(conn: psycopg.Connection, file_date: date) -> set[str]:
+    rows = conn.execute(
+        f"select distinct corporate_number from {SCHEMA}.{TABLE} where _file_date < %s",
+        (file_date,),
+    ).fetchall()
+    return {r[0] for r in rows}
+
+
+
+# ---------------------------------------------------------------------------
+# 5. 絞り込み
 # ---------------------------------------------------------------------------
 def filter_rows(
-        rows: Iterator[list[str]], pref_code: str | None, city_codes: set[str]
+        rows: Iterator[list[str]],
+        pref_code: str | None,
+        city_codes: set[str],
+        knowm: set[str],
 ) -> Iterator[list[str]]:
+    i_corp = COLUMNS.index("corporate_number")
     i_pref = COLUMNS.index("prefecture_code")
     i_city = COLUMNS.index("city_code")
     for row in rows:
-        if pref_code and row[i_pref] != pref_code:
-            continue
-        if city_codes and row[i_city] not in city_codes:
-            continue
-        yield row
+        in_range = (not pref_code or row[i_pref] == pref_code) and (
+            not city_codes or row[i_pref] in city_codes
+        )
+        if in_range or row[i_corp] in knowm:
+            yield row
+
 
 
 # ---------------------------------------------------------------------------
-# 5. 投入（同じファイルは入れ直す＝冪等）
+# 6. 投入（同じファイルは入れ直す＝冪等。0件なら巻き戻す）
 # ---------------------------------------------------------------------------
 def load(conn: psycopg.Connection, rows: Iterator[list[str]], source_file: str, file_date: date) -> tuple[int, int]:
     loaded_at = datetime.now(timezone.utc)
@@ -129,22 +180,31 @@ def load(conn: psycopg.Connection, rows: Iterator[list[str]], source_file: str, 
                 for row in rows:
                     copy.write_row([*row, source_file, file_date, loaded_at])
                     inserted += 1
+        if inserted == 0:
+            raise NoRowError # transaction ブロックを例外で抜ける → delete も含めてロールバック
     return deleted, inserted
 
 
-def summarize(conn: psycopg.Connection, source_file: str) -> None:
+def summarize(conn: psycopg.Connection, source_file: str, pref_code: str | None) -> None:
     rows = conn.execute(
-        f"select process, count(*) from {SCHEMA}.{TABLE} "
-        f"where _source_file = %s group by process order by process",
-        (source_file,),
+        f"""
+        select process,
+               count(*),
+               count(*) filter (where %(pref)s::text is not null and prefecture_code <> %(pref)s)
+        from {SCHEMA}.{TABLE}
+        where _source_file = %(f)s
+        group by process
+        order by process
+        """,
+        {"pref": pref_code, "f": source_file},
     ).fetchall()
-    print("処理区分別の件数:")
-    for process, n in rows:
-        print(f" {process}: {n}")
+    print("処理区分別の件数（うち範囲外）:")
+    for process, n, outside in rows:
+        print(f" {process}: {n} ({outside})")
 
 
 # ---------------------------------------------------------------------------
-# 6. エントリポイント
+# 7. エントリポイント
 # ---------------------------------------------------------------------------
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -159,16 +219,30 @@ def main() -> None:
 
     file_date = parse_file_date(args.zip_path, args.file_date)
     source_file = args.zip_path.name
+    is_diff = source_file.startswith(DIFF_PREFIX)
+    if is_diff and not args.pref_code:
+        sys.exit("差分は全国分のため --pref-code を指定してください")
 
     with connect() as conn:
         ensure_table(conn)
-        rows = filter_rows(read_rows(args.zip_path), args.pref_code, set(args.city_code))
+        known: set[str] = set()
+        if is_diff:
+            check_diff_order(conn, source_file, file_date)
+            known = known_corporate_numbers(conn, file_date)
+
+        rows = filter_rows(read_rows(args.zip_path), args.pref_code, set(args.city_code), known)
         try:
             deleted, inserted = load(conn, rows, source_file, file_date)
         except UnicodeDecodeError:
             sys.exit("UTF-8 で読めません。CSV「Unicode」版の zip か確認してください")
+        except NoRowError:
+            if is_diff:
+                print(f"{source_file}: 対象の行が0件のため投入しません（既存データも変更なし）")
+                return
+            sys.exit(f"{source_file}: 0件のため投入しません。絞り込み条件を確認してください")
+        
         print(f"{source_file} (file_date={file_date}): 削除 {deleted} 件 → 投入 {inserted} 件")
-        summarize(conn, source_file)
+        summarize(conn, source_file, args.pref_code)
 
 if __name__ == "__main__":
     main()

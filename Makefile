@@ -6,12 +6,16 @@ endif
 DBT_DIR   := dbt
 DBT       := uv run dbt
 DBT_FLAGS := --project-dir $(DBT_DIR) --profiles-dir $(DBT_DIR)
+PREF ?= 31
 
 .DEFAULT_GOAL := help
 .PHONY: help up down ps psql db-reset deps debug run test build clean load-houjin
 
 load-houjin: ## 法人番号 zip を raw_stage に投入（例: make load-houjin ZIP=data/raw/xxx.zip ARGS="--city-code 201"）
 	uv run python scripts/load_houjin.py $(ZIP) $(ARGS)
+
+load-houjin-diff: ## 差分 zip を投入（例: make load-houjin-diff ZIP=data/raw/diff_20261102.zip）
+	uv run python scripts/load_houjin.py $(ZIP) --pref-code $(PREF) $(ARGS)
 
 help: ## ターゲット一覧を表示
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-10s\033[0m %s\n", $$1, $$2}'
