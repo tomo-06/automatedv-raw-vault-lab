@@ -7,6 +7,7 @@ DBT_DIR   := dbt
 DBT       := uv run dbt
 DBT_FLAGS := --project-dir $(DBT_DIR) --profiles-dir $(DBT_DIR)
 PREF ?= 31
+LOAD_DATE ?=
 
 .DEFAULT_GOAL := help
 .PHONY: help up down ps psql db-reset deps debug run test build clean load-houjin
@@ -55,3 +56,6 @@ build: ## dbt build
 
 clean: ## target / dbt_packages を削除
 	$(DBT) clean $(DBT_FLAGS)
+
+dbt-run:
+	uv run dbt run --project-dir dbt --profiles-dir dbt --vars '{load_date: "$(LOAD_DATE)"}'
