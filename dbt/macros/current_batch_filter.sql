@@ -21,7 +21,7 @@
 
     {%- if raw_value is none or (raw_value | string) == '' -%}
         {{- exceptions.raise_compiler_error(
-            '変数 load_date が未指定です（例: dbt run --vars {load_date: 2026-10-30）'
+            '変数 load_date が未指定です（例: dbt run --vars {load_date: 2026-10-30}）'
         ) -}}
     {%- endif -%}
 
